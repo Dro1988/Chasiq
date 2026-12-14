@@ -242,6 +242,11 @@ button{font-family:inherit}
 
 /* AI visual ID */
 .vi-ai{background:rgba(245,158,11,.07); border:1px solid rgba(245,158,11,.35); border-radius:12px; padding:10px 12px; margin-top:10px}
+
+/* ---------- visual match ---------- */
+.vm-pct{font-family:var(--mono); font-variant-numeric:tabular-nums; font-weight:700; color:var(--acc); font-size:15px; white-space:nowrap}
+.vm-reasons{font-size:11px; color:var(--mut2); margin-top:2px}
+.vm-preview{width:100%; max-height:220px; object-fit:cover; border-radius:12px; border:1px solid var(--line2); margin-top:4px}
 #vi-pick img{cursor:pointer}
 
 /* ---------- catalog images ---------- */

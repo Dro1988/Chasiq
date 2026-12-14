@@ -263,6 +263,7 @@ function renderCatalog(){
   v.innerHTML = `
     <div class="notice">📚 <b>${catalog().length.toLocaleString()} castings</b> across ${br.length} brands — sourced from collector wikis, growing every release. Tap a car for its full story — or browse the 🏷️ Market to buy and sell with other collectors.</div>
     <input id="f-q" class="search" placeholder="🔍 Search casting, series…" value="${esc(f.q)}">
+    <button class="btn pri block" id="btn-vm" style="margin:0 0 10px">✨ Visual Match — ID a car from a photo</button>
     <div class="chips" id="f-brands">
       <button class="chip ${!f.brand?'on':''}" data-b="">All brands</button>
       ${br.map(b=>`<button class="chip ${f.brand===b?'on':''}" data-b="${esc(b)}">${esc(b)}</button>`).join('')}
@@ -306,6 +307,7 @@ function renderCatalog(){
       </div>`).join('') || '<div class="notice">No castings match those filters.</div>';
   };
   $('#f-q').addEventListener('input', e=>{ f.q=e.target.value; apply(); });
+  $('#btn-vm').addEventListener('click', visualMatchFlow);
   $('#f-brands').addEventListener('click', e=>{
     const b=e.target.closest('[data-b]'); if(!b) return;
     f.brand=b.dataset.b; f.series=''; f.year='';
@@ -432,8 +434,10 @@ async function renderCollection(){
     <button class="btn sec block" id="btn-custom">＋ Add custom car (not in catalog)</button>
     <div style="height:10px"></div>
     <div id="g-list">${items.map(gItemHTML).join('') || '<div class="notice">Your garage is empty. Add cars from the Catalog tab 📦</div>'}</div>
-    <button class="btn pri block" id="btn-scan2">📷 Scan a barcode</button>`;
+    <button class="btn pri block" id="btn-scan2">📷 Scan a barcode</button>
+    <button class="btn sec block" id="btn-vm2">✨ Visual Match — ID a car from a photo</button>`;
   $('#btn-scan2').addEventListener('click', openScanner);
+  $('#btn-vm2').addEventListener('click', visualMatchFlow);
   $('#btn-custom').addEventListener('click', openCustomAdd);
   $('#g-list').addEventListener('click', e=>{
     const g = e.target.closest('[data-g]'); if(g) go('detail', +g.dataset.g);
@@ -610,7 +614,8 @@ async function openScanner(){
     const hit = items.find(i=>i.upc===code);
     if(hit){ toast('Already in your garage ✅'); go('detail', hit.id); return; }
     const veil2 = modal(`<h3>Barcode: ${esc(code)}</h3>
-      <div class="notice">No catalog entry carries UPCs yet, so we can't auto-match this code (and we won't guess). Pick the casting below, or add it as a custom car with this UPC saved.</div>
+      <div class="notice">Most Hot Wheels barcodes are <b>assortment codes</b> — one code is shared by many different castings in a case — and almost no catalog entry carries a UPC yet. So a barcode alone can't pick the specific car (and we won't guess). Match it from a photo instead, or pick the casting below.</div>
+      <button class="btn pri block" id="sc-vm">✨ Visually match this car instead</button>
       <input id="sc-q" class="search" placeholder="🔍 Search the catalog…">
       <div id="sc-list" style="max-height:40vh;overflow-y:auto"></div>
       <button class="btn ghost block" id="sc-custom">＋ Add as custom car with this UPC</button>
@@ -629,6 +634,7 @@ async function openScanner(){
       closeModal(); go('detail', id);
     });
     veil2.querySelector('#sc-cancel').onclick = closeModal;
+    veil2.querySelector('#sc-vm').onclick = ()=>{ closeModal(); visualMatchFlow(); };
     veil2.querySelector('#sc-custom').onclick = async ()=>{
       const id = await put('collection', {cid:null, brand:'', name:'Scanned item', series:'', year:'', scale:'1:64',
         qty:1, condition:'Carded – Mint', price:'', date:'', notes:'', upc:code, photos:[], addedAt:new Date().toISOString(), custom:true});
@@ -1328,6 +1334,283 @@ function fuzzyCandidates(casting, brand){
     else if(bnorm && normTok(c.brand).indexOf(bnorm)>=0) score += 0.15;
     return { c:c, score:score, hit:hit };
   }).filter(x=>x.hit>0 && x.score>0.2).sort((a,b)=>b.score-a.score).slice(0,3);
+}
+
+/* ============================== Visual Match ==============================
+   The primary identification path. Barcodes on most die-cast (Hot Wheels
+   especially) are assortment codes shared across many castings, and the
+   catalog carries almost no UPCs — so a barcode can never name the specific
+   car. A photo can: the vision model describes what it sees, a pure scorer
+   ranks the catalog against that description, and the USER taps the exact
+   release. Nothing is ever auto-added. Same key + transport as the detail
+   page's identifyCarFlow; a different prompt and a catalog-wide matcher. */
+const VM_PROMPT = 'You are a die-cast model car expert. Look at this photo of a die-cast toy car (it may be loose or still on its card/packaging) and describe ONLY what you can actually see. '
+  + 'Return STRICT JSON only — no markdown, no commentary, just the JSON object: '
+  + '{"casting_guess":"<casting name if you recognize it, else empty string>","vehicle_words":"<words describing the vehicle you see: make, model, body style, distinctive features>","color":"<main body color you see, else empty string>","wheels":"<wheel style/color you see, else empty string>","visible_text":["<any readable words printed on the car or card>"],"series_text":"<series or line name if printed or visible, else empty string>","vehicle_type":"<e.g. pickup truck, open-wheel race car, hot rod, van>","confidence":<0-100>,"notes":"<anything else visible: tampos, carded or loose, packaging text>"} '
+  + 'Describe only what is visible. Use empty strings and empty arrays when unsure. Never invent a casting name — an empty casting_guess with honest vehicle_words is far more useful than a made-up name.';
+
+async function callVisionMatch(dataUrl, key){
+  const res = await fetch(VISION_ENDPOINT, {
+    method:'POST',
+    headers:{ 'Content-Type':'application/json', 'Authorization':'Bearer '+key },
+    body: JSON.stringify({
+      model: VISION_MODEL,
+      max_tokens: 600,
+      messages:[{ role:'user', content:[
+        { type:'text', text:VM_PROMPT },
+        { type:'image_url', image_url:{ url:dataUrl } }
+      ]}]
+    })
+  });
+  if(!res.ok){
+    const t = await res.text().catch(()=>'');
+    throw new Error('vision-api-'+res.status+(t?': '+t.slice(0,160):''));
+  }
+  const j = await res.json();
+  const text = (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '';
+  const m = text.match(/\{[\s\S]*\}/);
+  if(!m) throw new Error('vision-no-json');
+  return JSON.parse(m[0]);
+}
+
+/* ---- catalog matcher (pure): AI description -> ranked candidates ----
+   Weights: name/casting tokens dominate (60, casting_guess weighted 70/30
+   over descriptive words), exact name +15, colour +20, brand +12,
+   series +12, visible text +8, wheels +6. Percentages are each score
+   against the maximum achievable with the signals the AI actually
+   returned — so a weak description honestly produces weak percentages,
+   and a top hit under 30% (or no usable tokens, or AI confidence 0)
+   yields no candidates at all rather than a fabricated list. */
+const VM_STOP = new Set(['the','a','an','of','and','or','with','for','hot','wheels','hotwheels','toy','diecast','die','cast','model','edition','version']);
+function vmTokens(s){
+  return normTok(s).split(' ').filter(t=>t && !VM_STOP.has(t));
+}
+/* Colour words get a tiny synonym bridge — the catalog mixes English and
+   Italian colour names (e.g. "Rosso Corsa" is a red). */
+const VM_COLOR_SYN = { rosso:'red', azul:'blue', verde:'green', giallo:'yellow', nero:'black',
+  bianco:'white', grigio:'gray', grey:'gray', rosa:'pink', viola:'purple', marrone:'brown', oro:'gold', plata:'silver' };
+function vmColorSet(s){
+  const out = new Set();
+  normTok(s).split(' ').forEach(t=>{ if(!t) return; out.add(t); if(VM_COLOR_SYN[t]) out.add(VM_COLOR_SYN[t]); });
+  return out;
+}
+function scoreVisualMatch(desc){
+  if(!desc) return [];
+  const conf = Math.max(0, Math.min(100, +desc.confidence||0));
+  if(conf===0) return [];
+  const uniq = a => [...new Set(a)];
+  const guessToks = uniq(vmTokens(desc.casting_guess));
+  const wordToks = uniq(vmTokens((desc.vehicle_words||'') + ' ' + (desc.vehicle_type||'')));
+  const seriesToks = uniq(vmTokens(desc.series_text));
+  const visArr = Array.isArray(desc.visible_text) ? desc.visible_text : [];
+  const visToks = uniq(vmTokens(visArr.join(' ')));
+  const wheelToks = uniq(vmTokens(desc.wheels));
+  const colorBase = normTok(desc.color).split(' ').filter(Boolean);
+  /* A description with no name-bearing words at all (colour/series alone)
+     is not an identification — never rank on it. */
+  if(!guessToks.length && !wordToks.length) return [];
+  const rawText = normTok([desc.casting_guess||'', desc.vehicle_words||'', visArr.join(' '), desc.series_text||''].join(' '));
+  const brandList = brands();
+  const brandHit = {};
+  brandList.forEach(b=>{ brandHit[b] = rawText.indexOf(normTok(b))>=0; });
+  let maxScore = 0;
+  if(guessToks.length || wordToks.length) maxScore += 60;
+  if(guessToks.length) maxScore += 15;
+  if(brandList.some(b=>brandHit[b])) maxScore += 12;
+  if(colorBase.length) maxScore += 20;
+  if(seriesToks.length) maxScore += 12;
+  if(visToks.length) maxScore += 8;
+  if(wheelToks.length) maxScore += 6;
+  if(maxScore<=0) return [];
+  const scored = [];
+  for(const c of catalog()){
+    const nt = new Set(vmTokens(c.name));
+    if(!nt.size) continue;
+    let score = 0; const reasons = [];
+    let gHit = 0; guessToks.forEach(t=>{ if(nt.has(t)) gHit++; });
+    let wHit = 0; wordToks.forEach(t=>{ if(nt.has(t)) wHit++; });
+    const gFrac = guessToks.length ? gHit/guessToks.length : 0;
+    const wFrac = wordToks.length ? wHit/wordToks.length : 0;
+    let nameScore = 0;
+    if(guessToks.length && wordToks.length) nameScore = 60*(0.7*gFrac + 0.3*wFrac);
+    else if(guessToks.length) nameScore = 60*gFrac;
+    else if(wordToks.length) nameScore = 60*wFrac;
+    if(nameScore>0){ score += nameScore; reasons.push('Name match'); }
+    if(desc.casting_guess && normTok(c.name)===normTok(desc.casting_guess)){ score += 15; reasons.push('Exact name'); }
+    if(brandHit[c.brand]){ score += 12; reasons.push('Brand match'); }
+    if(colorBase.length){
+      const rc = vmColorSet(c.color && c.color!=='None' ? c.color : '');
+      let cHit = 0; colorBase.forEach(t=>{ if(rc.has(t) || (VM_COLOR_SYN[t] && rc.has(VM_COLOR_SYN[t]))) cHit++; });
+      if(cHit>0){ score += 20*(cHit/colorBase.length); reasons.push('Color match'); }
+    }
+    if(seriesToks.length){
+      const st = new Set(vmTokens(c.series));
+      let sHit = 0; seriesToks.forEach(t=>{ if(st.has(t)) sHit++; });
+      if(sHit>0){ score += 12*(sHit/seriesToks.length); reasons.push('Series match'); }
+    }
+    if(visToks.length){
+      const vst = new Set([...nt, ...vmTokens(c.series)]);
+      let vHit = 0; visToks.forEach(t=>{ if(vst.has(t)) vHit++; });
+      if(vHit>0){ score += 8*(vHit/visToks.length); reasons.push('Visible text match'); }
+    }
+    if(wheelToks.length && c.wheels){
+      const wt = new Set(vmTokens(c.wheels));
+      let whHit = 0; wheelToks.forEach(t=>{ if(wt.has(t)) whHit++; });
+      if(whHit>0){ score += 6*(whHit/wheelToks.length); reasons.push('Wheels match'); }
+    }
+    if(score>0) scored.push({ c:c, score:score, reasons:reasons, nameScore:nameScore });
+  }
+  /* Anchor rule: a candidate needs a real name anchor (>= 30% of the name
+     weight). Colour + one stray shared word is not an identification —
+     without this, a nonsense description surfaces confident-looking junk. */
+  const anchored = scored.filter(x=>x.nameScore>=18);
+  if(!anchored.length) return [];
+  anchored.sort((a,b)=>b.score-a.score);
+  if(Math.round(100*anchored[0].score/maxScore) < 30) return [];
+  return anchored.slice(0,5).map(x=>({ c:x.c, pct:Math.max(1, Math.round(100*x.score/maxScore)), reasons:x.reasons }));
+}
+
+function vmErrorText(err){
+  const msg = String((err && err.message) || err);
+  if(msg.indexOf('vision-api-401')===0||msg.indexOf('vision-api-400')===0) return 'Google rejected the key ('+msg.split(':')[0].replace('vision-api-','HTTP ')+'). Check it under More → AI visual ID — it must be a valid AI Studio key.';
+  if(msg.indexOf('vision-api-429')===0) return 'Rate limited by Google (HTTP 429). Wait a minute and try again.';
+  if(msg.indexOf('vision-no-json')===0) return 'The AI answered but not in the expected format. Try again.';
+  if(msg.indexOf('Failed to fetch')>=0||msg.indexOf('NetworkError')>=0) return 'Network error — check your connection and try again.';
+  return 'Something went wrong talking to the vision API.';
+}
+
+function visualMatchFlow(){
+  const key = visionKey();
+  if(!key){
+    const veil = modal(`<h3>✨ Visual Match</h3>
+      <div class="stub-box"><span class="big">🔑</span>
+      <b>Visual Match needs your free Google AI Studio key.</b><br><br>
+      Add it under <b>More → ✨ AI visual ID</b> (get one free at aistudio.google.com/apikey). The key stays on this device — it's only ever sent to Google's API.</div>
+      <button class="btn pri block" id="vm-goset">Open AI visual ID settings</button>
+      <button class="btn ghost block" id="vm-cancel0">Cancel</button>`);
+    veil.querySelector('#vm-goset').onclick = ()=>{ closeModal(); go('more'); };
+    veil.querySelector('#vm-cancel0').onclick = closeModal;
+    return;
+  }
+  let photo = '';
+  const veil = modal(`<h3>✨ Visual Match</h3>
+    <div class="small mut" style="margin-bottom:8px">Barcodes on most die-cast are assortment codes shared by many castings — a photo is the reliable way to ID the exact car. The AI describes what it sees, Chasiq ranks the closest catalog releases, and <b>you</b> tap the exact one. Nothing is added automatically.</div>
+    <div id="vm-prev"></div>
+    <div class="row2" style="margin-top:8px">
+      <button class="btn sec" id="vm-cam" style="flex:1">📷 Take photo</button>
+      <button class="btn sec" id="vm-pick" style="flex:1">🖼️ Choose photo</button>
+    </div>
+    <input type="file" id="vm-file-cam" accept="image/*" capture="environment" class="hidden">
+    <input type="file" id="vm-file-lib" accept="image/*" class="hidden">
+    <div id="vm-out"></div>
+    <button class="btn pri block" id="vm-go" disabled>🔍 Match this car</button>
+    <button class="btn ghost block" id="vm-cancel">Cancel</button>`);
+  const goBtn = veil.querySelector('#vm-go');
+  const out = veil.querySelector('#vm-out');
+  const camInp = veil.querySelector('#vm-file-cam'), libInp = veil.querySelector('#vm-file-lib');
+  const onFile = inp => async ()=>{
+    if(!inp.files || !inp.files[0]) return;
+    try{
+      photo = await fileToPhoto(inp.files[0]);
+      veil.querySelector('#vm-prev').innerHTML = `<img class="vm-preview" src="${photo}" alt="your car">`;
+      out.innerHTML = '';
+      goBtn.style.display = ''; goBtn.disabled = false; goBtn.textContent = '🔍 Match this car';
+    }catch(e){ toast('Could not read that photo'); }
+  };
+  veil.querySelector('#vm-cam').onclick = ()=>camInp.click();
+  veil.querySelector('#vm-pick').onclick = ()=>libInp.click();
+  camInp.addEventListener('change', onFile(camInp));
+  libInp.addEventListener('change', onFile(libInp));
+  veil.querySelector('#vm-cancel').onclick = closeModal;
+  goBtn.onclick = async ()=>{
+    if(!photo) return;
+    goBtn.disabled = true; goBtn.textContent = '🧠 Asking the AI…';
+    out.innerHTML = '<div class="small mut" style="margin:8px 0">Sending the photo to Google\'s vision model…</div>';
+    let desc;
+    try{
+      desc = await callVisionMatch(photo, key);
+    }catch(err){
+      out.innerHTML = `<div class="stub-box"><span class="big">⚠️</span><b>Visual Match failed.</b><br><br>${esc(vmErrorText(err))}</div>`;
+      goBtn.disabled = false; goBtn.textContent = '🔍 Try again';
+      return;
+    }
+    const conf = Math.max(0, Math.min(100, +desc.confidence||0));
+    const cands = scoreVisualMatch(desc);
+    const customPrefill = ()=>({ ai:true, name:desc.casting_guess||'', series:desc.series_text||'', photo:photo,
+      notes:'Visual Match: ' + (desc.notes||'') });
+    if(!cands.length){
+      out.innerHTML = `<div class="stub-box"><span class="big">🤷</span><b>Couldn't identify it.</b><br><br>
+        ${desc.notes ? 'What the AI saw: ' + esc(desc.notes) + '<br><br>' : ''}No catalog release matched confidently — and we won't guess.<br><br>
+        <b>Photo tips:</b> front 3/4 angle, good light, car filling the frame, card text readable if it's still carded.</div>
+        <button class="btn sec block" id="vm-custom2">＋ Add as custom car with my photo</button>`;
+      out.querySelector('#vm-custom2').onclick = ()=>{ closeModal(); openCustomAdd(customPrefill()); };
+      goBtn.disabled = false; goBtn.textContent = '🔍 Try again with this photo';
+      return;
+    }
+    const paintConfirm = x=>{
+      const c = x.c;
+      const sameName = catalog().filter(y=>y.name===c.name);
+      out.innerHTML = `
+        ${catImgHTML(c, true)}
+        <h3 style="margin-top:10px">${esc(c.name)}</h3>
+        <div class="small mut">${esc(c.brand)} · ${esc(c.series)} · ${esc(c.year)} · ${esc(c.scale||'')}</div>
+        <div class="cpills" style="margin-top:8px">
+          ${c.color && c.color!=='None' ? `<span class="pill">${esc(c.color)}</span>` : ''}
+          ${c.wheels ? `<span class="pill">${esc(c.wheels)}</span>` : ''}
+          ${c.sku ? `<span class="pill mono">${esc(c.sku)}</span>` : ''}
+          <span class="pill acc">${x.pct}% match</span>
+        </div>
+        ${sameName.length>1 ? `<div class="notice" style="margin-top:10px">⚠️ One of <b>${sameName.length} releases</b> with this name — check the color and wheels match yours, or pick a different release below:</div>
+        <div id="vm-vars">${sameName.map(y=>`
+          <div class="g-item" data-vmv="${y.id}">${thumbHTML(y)}
+            <div class="g-info"><div class="n">${esc(y.color && y.color!=='None' ? y.color : y.name)}</div>
+            <div class="m">${esc(y.year)} · ${esc(y.series)}${y.wheels ? ' · ' + esc(y.wheels) : ''}</div></div>
+            ${y.id===c.id ? '<div class="vm-pct">✓</div>' : ''}</div>`).join('')}</div>` : ''}
+        <button class="btn pri block" id="vm-add">✓ Add this exact car</button>
+        <button class="btn ghost block" id="vm-back">← Back to matches</button>`;
+      out.querySelector('#vm-back').onclick = paintResults;
+      out.querySelector('#vm-add').onclick = async ()=>{
+        closeModal();
+        const id = await addToCollection(c.id);
+        if(id!=null) go('detail', id);
+      };
+      const vars = out.querySelector('#vm-vars');
+      if(vars) vars.addEventListener('click', e=>{
+        const row = e.target.closest('[data-vmv]'); if(!row) return;
+        const y = catById(row.dataset.vmv); if(!y || y.id===c.id) return;
+        paintConfirm({ c:y, pct:x.pct, reasons:x.reasons });
+      });
+    };
+    const paintResults = ()=>{
+      const seen = [desc.color, desc.vehicle_words, desc.vehicle_type].filter(Boolean).map(esc).join(' · ');
+      out.innerHTML = `
+        <div class="vi-ai"><div class="small mut">What the AI saw <span class="badge">${conf}% confident</span></div>
+        ${desc.casting_guess ? `<div style="font-weight:700;font-size:16px;margin:4px 0">${esc(desc.casting_guess)}</div>` : ''}
+        ${seen ? `<div class="small">${seen}</div>` : ''}
+        ${desc.notes ? `<div class="small mut" style="margin-top:6px">👁 ${esc(desc.notes)}</div>` : ''}</div>
+        <div class="sec-title" style="margin-top:10px">Closest catalog releases — tap the exact one</div>
+        ${cands.map((x,i)=>`
+          <div class="g-item" data-vm="${i}">${thumbHTML(x.c)}
+            <div class="g-info"><div class="n">${esc(x.c.name)}</div>
+            <div class="m">${esc(x.c.brand)} · ${esc(x.c.series)} · ${esc(x.c.year)}${x.c.color && x.c.color!=='None' ? ' · ' + esc(x.c.color) : ''}</div>
+            <div class="vm-reasons">${x.reasons.map(esc).join(' · ')}</div></div>
+            <div class="vm-pct">${x.pct}%</div></div>`).join('')}
+        <button class="btn ghost block" id="vm-none">None of these</button>
+        <div class="small mut" style="margin-top:8px">Match % is how strongly the photo description fits each release — always check the color and wheels against your car before adding.</div>`;
+      goBtn.style.display = 'none';
+      out.querySelectorAll('[data-vm]').forEach(row=>row.addEventListener('click', ()=>paintConfirm(cands[+row.dataset.vm])));
+      out.querySelector('#vm-none').onclick = ()=>{
+        out.innerHTML = `<div class="notice">No problem — the AI can miss. Retake the photo, search the catalog yourself, or add the car as a custom entry with your photo attached.</div>
+          <button class="btn sec block" id="vm-retake">📷 Retake photo</button>
+          <button class="btn sec block" id="vm-search">🔍 Search the catalog</button>
+          <button class="btn sec block" id="vm-custom3">＋ Add as custom car with my photo</button>`;
+        out.querySelector('#vm-retake').onclick = ()=>camInp.click();
+        out.querySelector('#vm-search').onclick = ()=>{ closeModal(); go('catalog'); };
+        out.querySelector('#vm-custom3').onclick = ()=>{ closeModal(); openCustomAdd(customPrefill()); };
+      };
+    };
+    paintResults();
+  };
 }
 
 async function identifyCarFlow(it){
