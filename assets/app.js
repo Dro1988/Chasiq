@@ -1449,6 +1449,14 @@ function vmTokens(s){
    Italian colour names (e.g. "Rosso Corsa" is a red). */
 const VM_COLOR_SYN = { rosso:'red', azul:'blue', verde:'green', giallo:'yellow', nero:'black',
   bianco:'white', grigio:'gray', grey:'gray', rosa:'pink', viola:'purple', marrone:'brown', oro:'gold', plata:'silver' };
+/* Near colours get half credit: card art and phone white-balance routinely
+   turn a metalflake orange car red (and vice versa), so an exact-token-only
+   colour match can push the right release out of the top 5 entirely. */
+const VM_COLOR_NEAR = { red:['orange','pink','magenta','maroon'], orange:['red','gold','copper'],
+  pink:['red','magenta','purple'], magenta:['pink','purple','red'], purple:['magenta','blue','pink'],
+  blue:['purple','teal','turquoise'], teal:['blue','green','turquoise'], green:['teal','turquoise'],
+  gold:['yellow','orange','copper'], yellow:['gold','orange'], brown:['maroon','copper','gold'],
+  maroon:['red','brown'], copper:['orange','brown','gold'], silver:['gray','chrome'], gray:['silver','chrome'] };
 function vmColorSet(s){
   const out = new Set();
   normTok(s).split(' ').forEach(t=>{ if(!t) return; out.add(t); if(VM_COLOR_SYN[t]) out.add(VM_COLOR_SYN[t]); });
@@ -1465,6 +1473,12 @@ function scoreVisualMatch(desc){
   const visArr = Array.isArray(desc.visible_text) ? desc.visible_text : [];
   const visToks = uniq(vmTokens(visArr.join(' ')));
   const wheelToks = uniq(vmTokens(desc.wheels));
+  /* A series fraction read off the card ("1/10") is a strong signal, but as
+     loose tokens it also half-matches "1:50" and "2/10". Keep fractions whole
+     and match them against the series string as a unit. */
+  const vmFrac = t => { const m = String(t||'').match(/(\d+)\s*\/\s*(\d+)/); return m ? m[1]+'/'+m[2] : ''; };
+  const visFracs = uniq(visArr.map(vmFrac).filter(Boolean));
+  const seriesFrac = vmFrac(desc.series_text);
   const colorBase = normTok(desc.color).split(' ').filter(Boolean);
   /* A description with no name-bearing words at all (colour/series alone)
      is not an identification — never rank on it. */
@@ -1500,8 +1514,13 @@ function scoreVisualMatch(desc){
     if(brandHit[c.brand]){ score += 12; reasons.push('Brand match'); }
     if(colorBase.length){
       const rc = vmColorSet(c.color && c.color!=='None' ? c.color : '');
-      let cHit = 0; colorBase.forEach(t=>{ if(rc.has(t) || (VM_COLOR_SYN[t] && rc.has(VM_COLOR_SYN[t]))) cHit++; });
+      let cHit = 0, cNear = 0;
+      colorBase.forEach(t=>{
+        if(rc.has(t) || (VM_COLOR_SYN[t] && rc.has(VM_COLOR_SYN[t]))) cHit++;
+        else if((VM_COLOR_NEAR[t]||[]).some(n=>rc.has(n))) cNear++;
+      });
       if(cHit>0){ score += 20*(cHit/colorBase.length); reasons.push('Color match'); }
+      if(cNear>0){ score += 10*(cNear/colorBase.length); reasons.push('Close color'); }
     }
     if(seriesToks.length){
       const st = new Set(vmTokens(c.series));
@@ -1509,13 +1528,24 @@ function scoreVisualMatch(desc){
       if(sHit>0){ score += 12*(sHit/seriesToks.length); reasons.push('Series match'); }
     }
     if(visToks.length){
-      const vst = new Set([...nt, ...vmTokens(c.series)]);
-      let vHit = 0; visToks.forEach(t=>{ if(vst.has(t)) vHit++; });
-      if(vHit>0){ score += 8*(vHit/visToks.length); reasons.push('Visible text match'); }
+      const cFrac = vmFrac(c.series);
+      if(visFracs.length && cFrac && visFracs.indexOf(cFrac)>=0){
+        score += 8; reasons.push('Series number match');
+      } else {
+        const vst = new Set([...nt, ...vmTokens(c.series)]);
+        const fracToks = new Set(visFracs.flatMap(f=>f.split('/')));
+        const plainToks = visToks.filter(t=>!fracToks.has(t));
+        let vHit = 0; plainToks.forEach(t=>{ if(vst.has(t)) vHit++; });
+        if(vHit>0 && plainToks.length){ score += 8*(vHit/plainToks.length); reasons.push('Visible text match'); }
+      }
+    }
+    if(seriesFrac && vmFrac(c.series)===seriesFrac && visFracs.indexOf(seriesFrac)<0){
+      score += 6; reasons.push('Series number match');
     }
     if(wheelToks.length && c.wheels){
       const wt = new Set(vmTokens(c.wheels));
-      let whHit = 0; wheelToks.forEach(t=>{ if(wt.has(t)) whHit++; });
+      if(wt.has('aerodisc')) wt.add('disc');
+      let whHit = 0; wheelToks.forEach(t=>{ if(wt.has(t) || (t==='aerodisc' && wt.has('disc'))) whHit++; });
       if(whHit>0){ score += 6*(whHit/wheelToks.length); reasons.push('Wheels match'); }
     }
     if(score>0) scored.push({ c:c, score:score, reasons:reasons, nameScore:nameScore });
