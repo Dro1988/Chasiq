@@ -1349,28 +1349,65 @@ const VM_PROMPT = 'You are a die-cast model car expert. Look at this photo of a 
   + '{"casting_guess":"<casting name if you recognize it, else empty string>","vehicle_words":"<words describing the vehicle you see: make, model, body style, distinctive features>","color":"<main body color you see, else empty string>","wheels":"<wheel style/color you see, else empty string>","visible_text":["<any readable words printed on the car or card>"],"series_text":"<series or line name if printed or visible, else empty string>","vehicle_type":"<e.g. pickup truck, open-wheel race car, hot rod, van>","confidence":<0-100>,"notes":"<anything else visible: tampos, carded or loose, packaging text>"} '
   + 'Describe only what is visible. Use empty strings and empty arrays when unsure. Never invent a casting name — an empty casting_guess with honest vehicle_words is far more useful than a made-up name.';
 
-async function callVisionMatch(dataUrl, key){
-  const res = await fetch(VISION_ENDPOINT, {
-    method:'POST',
-    headers:{ 'Content-Type':'application/json', 'Authorization':'Bearer '+key },
-    body: JSON.stringify({
-      model: VISION_MODEL,
-      max_tokens: 600,
-      messages:[{ role:'user', content:[
-        { type:'text', text:VM_PROMPT },
-        { type:'image_url', image_url:{ url:dataUrl } }
-      ]}]
-    })
-  });
-  if(!res.ok){
-    const t = await res.text().catch(()=>'');
-    throw new Error('vision-api-'+res.status+(t?': '+t.slice(0,160):''));
-  }
-  const j = await res.json();
-  const text = (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '';
+function visionText(j){
+  const ch = j && j.choices && j.choices[0];
+  const msg = ch && ch.message;
+  let c = msg && msg.content;
+  if(Array.isArray(c)) c = c.map(p=> (typeof p==='string' ? p : (p && p.text) || '')).join('');
+  if(typeof c === 'string' && c) return c;
+  const cand = j && j.candidates && j.candidates[0];
+  const parts = cand && cand.content && cand.content.parts;
+  if(Array.isArray(parts)) return parts.map(p=> (p && p.text) || '').join('');
+  return '';
+}
+/* Parse the vision model's answer into a description object. Returns null
+   when there is nothing usable. Tolerates markdown fences, prose around
+   the JSON, and slightly malformed JSON (falls back to field salvage). */
+function parseVisionDesc(text){
+  if(!text) return null;
   const m = text.match(/\{[\s\S]*\}/);
-  if(!m) throw new Error('vision-no-json');
-  return JSON.parse(m[0]);
+  if(!m) return null;
+  try{ const d = JSON.parse(m[0]); if(d && typeof d==='object') return d; }catch(e){/* fall through to salvage */}
+  const grab = k=>{ const r = m[0].match(new RegExp('"'+k+'"\\s*:\\s*"([^"]*)"')); return r ? r[1] : ''; };
+  const conf = m[0].match(/"confidence"\s*:\s*(\d+)/);
+  const vt = m[0].match(/"visible_text"\s*:\s*\[([\s\S]*?)\]/);
+  const desc = { casting_guess:grab('casting_guess'), vehicle_words:grab('vehicle_words'), color:grab('color'),
+    wheels:grab('wheels'), series_text:grab('series_text'), vehicle_type:grab('vehicle_type'), notes:grab('notes'),
+    confidence: conf ? +conf[1] : 50,
+    visible_text: vt ? vt[1].split(',').map(x=>x.replace(/["\s]/g,'')).filter(Boolean) : [] };
+  return (desc.casting_guess || desc.vehicle_words || desc.color) ? desc : null;
+}
+async function callVisionMatch(dataUrl, key){
+  const ask = async (extra, maxTok)=>{
+    const res = await fetch(VISION_ENDPOINT, {
+      method:'POST',
+      headers:{ 'Content-Type':'application/json', 'Authorization':'Bearer '+key },
+      body: JSON.stringify({
+        model: VISION_MODEL,
+        max_tokens: maxTok,
+        messages:[{ role:'user', content:[
+          { type:'text', text:VM_PROMPT + extra },
+          { type:'image_url', image_url:{ url:dataUrl } }
+        ]}]
+      })
+    });
+    if(!res.ok){
+      const t = await res.text().catch(()=>'');
+      throw new Error('vision-api-'+res.status+(t?': '+t.slice(0,160):''));
+    }
+    return visionText(await res.json());
+  };
+  let raw = await ask('', 1500);
+  let desc = parseVisionDesc(raw);
+  if(!desc){
+    /* The model sometimes answers in prose, wraps the JSON oddly, or its
+       reasoning eats the whole token budget and the visible answer comes
+       back empty. One sterner retry before giving up. */
+    raw = await ask(' IMPORTANT: Output ONLY the JSON object - no reasoning, no markdown fences, no commentary before or after it.', 1500);
+    desc = parseVisionDesc(raw);
+  }
+  if(!desc){ const e = new Error('vision-no-json'); e.snippet = String(raw||'').slice(0,140); throw e; }
+  return desc;
 }
 
 /* ---- catalog matcher (pure): AI description -> ranked candidates ----
@@ -1530,7 +1567,7 @@ function visualMatchFlow(){
     try{
       desc = await callVisionMatch(photo, key);
     }catch(err){
-      out.innerHTML = `<div class="stub-box"><span class="big">⚠️</span><b>Visual Match failed.</b><br><br>${esc(vmErrorText(err))}</div>`;
+      out.innerHTML = `<div class="stub-box"><span class="big">⚠️</span><b>Visual Match failed.</b><br><br>${esc(vmErrorText(err))}${err.snippet ? '<br><br><span class=\"small mut\">What the AI sent back: ' + esc(err.snippet) + '...</span>' : ''}</div>`;
       goBtn.disabled = false; goBtn.textContent = '🔍 Try again';
       return;
     }
