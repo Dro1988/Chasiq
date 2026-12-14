@@ -102,6 +102,7 @@ function seriesGroups(){
 const S = {
   tab:'catalog',
   f:{ q:'', brand:'', series:'', year:'' },
+  g:{ q:'', sort:'recent' },
   detailId:null, detailTab:null,
   scanStream:null, scanRAF:0,
 };
@@ -421,37 +422,93 @@ async function renderCatDetail(cid){
 const CONDITIONS = ['Carded – Mint','Carded – Near Mint','Carded – Good','Loose – Mint','Loose – Excellent','Loose – Played','Custom / Repaint','Other'];
 async function renderCollection(){
   const items = await all('collection');
-  items.sort((a,b)=>(b.addedAt||'').localeCompare(a.addedAt||''));
   const pieces = items.reduce((n,i)=>n+(+i.qty||1),0);
+  const gf = S.g;
   const v = $('#view');
   v.innerHTML = `
     <div class="stat-tiles">
-      <div class="tile"><div class="tv">${pieces}</div><div class="tl">pieces</div></div>
+      <div class="tile"><div class="tv" id="g-pieces">${pieces}</div><div class="tl">pieces</div></div>
       <div class="tile"><div class="tv">${items.length}</div><div class="tl">unique castings</div></div>
     </div>
     <div class="sec-title">My garage</div>
     <div class="notice">Tap a car to edit it, add photos, or scan its barcode. <b>+ Custom</b> adds a car not in the catalog yet.</div>
     <button class="btn sec block" id="btn-custom">＋ Add custom car (not in catalog)</button>
     <div style="height:10px"></div>
-    <div id="g-list">${items.map(gItemHTML).join('') || '<div class="notice">Your garage is empty. Add cars from the Catalog tab 📦</div>'}</div>
+    <input id="g-q" class="search" placeholder="🔍 Search your garage…" value="${esc(gf.q)}">
+    <div class="row2" style="margin-bottom:10px">
+      <select id="g-sort" aria-label="Sort garage">
+        <option value="recent" ${gf.sort==='recent'?'selected':''}>Recently added</option>
+        <option value="name" ${gf.sort==='name'?'selected':''}>Name A–Z</option>
+        <option value="brand" ${gf.sort==='brand'?'selected':''}>Brand</option>
+        <option value="year" ${gf.sort==='year'?'selected':''}>Year — newest</option>
+      </select>
+    </div>
+    <div id="g-list"></div>
     <button class="btn pri block" id="btn-scan2">📷 Scan a barcode</button>
     <button class="btn sec block" id="btn-vm2">✨ Visual Match — ID a car from a photo</button>`;
+  const apply = ()=>{
+    const q = gf.q.trim().toLowerCase();
+    const list = items.filter(it=> !q || (it.name+' '+it.brand+' '+it.series).toLowerCase().includes(q));
+    if(gf.sort==='name') list.sort((a,b)=>(a.name||'').localeCompare(b.name||''));
+    else if(gf.sort==='brand') list.sort((a,b)=>(a.brand||'').localeCompare(b.brand||'') || (a.name||'').localeCompare(b.name||''));
+    else if(gf.sort==='year') list.sort((a,b)=>(parseInt(b.year,10)||0)-(parseInt(a.year,10)||0));
+    else list.sort((a,b)=>(b.addedAt||'').localeCompare(a.addedAt||''));
+    $('#g-list').innerHTML = list.length
+      ? `<div class="g-grid">${list.map(gCardHTML).join('')}</div>`
+      : (items.length
+          ? '<div class="notice">No cars match your search.</div>'
+          : '<div class="notice">Your garage is empty. Add cars from the Catalog tab 📦</div>');
+  };
+  apply();
   $('#btn-scan2').addEventListener('click', openScanner);
   $('#btn-vm2').addEventListener('click', visualMatchFlow);
   $('#btn-custom').addEventListener('click', openCustomAdd);
-  $('#g-list').addEventListener('click', e=>{
-    const g = e.target.closest('[data-g]'); if(g) go('detail', +g.dataset.g);
+  $('#g-q').addEventListener('input', e=>{ gf.q=e.target.value; apply(); });
+  $('#g-sort').addEventListener('change', e=>{ gf.sort=e.target.value; apply(); });
+  $('#g-list').addEventListener('click', async e=>{
+    const step = e.target.closest('[data-dec],[data-inc]');
+    if(step){
+      const id = +(step.dataset.dec||step.dataset.inc);
+      const it = items.find(x=>x.id===id); if(!it) return;
+      const next = Math.max(1, (+it.qty||1) + (step.dataset.inc?1:-1));
+      if(next===(+it.qty||1)) return;
+      it.qty = next;
+      await put('collection', it);
+      const card = step.closest('[data-g]');
+      const qv = card && card.querySelector('[data-qtyval]'); if(qv) qv.textContent = next;
+      const pv = $('#g-pieces'); if(pv) pv.textContent = items.reduce((n,i)=>n+(+i.qty||1),0);
+      return;
+    }
+    const card = e.target.closest('[data-g]'); if(card) go('detail', +card.dataset.g);
   });
 }
-function gItemHTML(it){
-  const ph = (it.photos&&it.photos[0])
-    ? `<img class="g-thumb" src="${it.photos[0]}" alt="">`
-    : `<div class="g-thumb ph">🚗</div>`;
-  return `<div class="g-item" data-g="${it.id}">${ph}
-    <div class="g-info"><div class="n">${esc(it.name)}</div>
-    <div class="m">${esc(it.brand)} · ${esc(it.series)} · ${esc(it.year)}</div>
-    <div class="m mut">${esc(it.condition||'')}</div></div>
-    <div class="g-qty">×${esc(it.qty||1)}</div></div>`;
+/* Garage card photo, in priority order: the owner's own photo of the car,
+   then the catalog photo of the exact release the item came from (lazy-loaded
+   through the same proxy/queue machinery as the catalog), and only then the
+   emoji placeholder. Custom cars (no cid) skip the catalog step. */
+function gPhotoHTML(it){
+  if(it.photos && it.photos[0]) return `<img src="${it.photos[0]}" alt="">`;
+  const c = it.cid ? catById(it.cid) : null;
+  if(c && c.img){
+    return `<img data-src="${imgProxy(c.img)}" src="${IMG_PIXEL}" alt="${esc(it.name)}" data-ph="${esc(brandInitial(c))}" data-phcls="g-well-ph" onload="__chasiqImgOk()" onerror="__chasiqImgErr(this)">`;
+  }
+  return `<div class="g-well-ph" aria-hidden="true">🚗</div>`;
+}
+function gCardHTML(it){
+  return `<div class="g-card" data-g="${it.id}">
+    <div class="g-well">${gPhotoHTML(it)}</div>
+    <div class="g-body">
+      <div class="g-name">${esc(it.name)}</div>
+      <div class="g-meta">${esc(it.brand)} · ${esc(it.year)}</div>
+      ${it.series?`<div class="cpills"><span class="pill">${esc(it.series)}</span></div>`:''}
+      <div class="g-cond">${esc(it.condition||'')}</div>
+      <div class="g-stepper">
+        <button class="g-step" data-dec="${it.id}" aria-label="One less">−</button>
+        <span class="g-qty" data-qtyval>${esc(+it.qty||1)}</span>
+        <button class="g-step" data-inc="${it.id}" aria-label="One more">+</button>
+      </div>
+    </div>
+  </div>`;
 }
 function openCustomAdd(prefill){
   const br = brands();

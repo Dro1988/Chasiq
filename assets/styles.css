@@ -152,6 +152,37 @@ button{font-family:inherit}
 .g-qty{background:linear-gradient(135deg,var(--acc),var(--acc2)); color:var(--onacc); font-weight:800; font-family:var(--mono); font-size:13px;
   border-radius:999px; min-width:30px; height:30px; display:flex; align-items:center; justify-content:center; padding:0 8px}
 
+/* ---------- garage card grid ---------- */
+.g-grid{display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px}
+.g-grid>*{min-width:0}
+@media(min-width:560px){.g-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
+.g-card{
+  background:var(--card); border:1px solid var(--line); border-radius:var(--r);
+  overflow:hidden; display:flex; flex-direction:column; cursor:pointer;
+}
+.g-card:active{border-color:var(--line2)}
+.g-well{
+  aspect-ratio:4/3; overflow:hidden; display:flex; margin:0;
+  background:linear-gradient(160deg,var(--well),var(--well2));
+}
+.g-well img{width:100%; height:100%; object-fit:cover; display:block; background:var(--well)}
+.g-well-ph{
+  flex:1; display:flex; align-items:center; justify-content:center;
+  font-size:34px; background:linear-gradient(160deg,var(--well),var(--well2));
+}
+.g-body{padding:10px; display:flex; flex-direction:column; gap:6px; flex:1}
+.g-name{font-weight:800; font-size:14px; line-height:1.25;
+  display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; min-height:2.5em}
+.g-meta{font-size:12px; color:var(--mut); white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.g-cond{font-size:12px; color:var(--mut2)}
+.g-stepper{margin-top:auto; padding-top:4px; display:flex; align-items:center; gap:8px}
+.g-step{
+  width:30px; height:30px; flex:0 0 auto; border-radius:10px; cursor:pointer;
+  background:var(--card2); color:var(--txt); border:1px solid var(--line2);
+  font-size:16px; font-weight:800; display:flex; align-items:center; justify-content:center;
+}
+.g-step:active{transform:scale(.94)}
+
 /* ---------- detail ---------- */
 .detail-head{display:flex; gap:12px; align-items:center; margin-bottom:12px}
 .detail-head .big{width:84px; height:84px; border-radius:14px; object-fit:cover; background:linear-gradient(160deg,var(--well),var(--well2))}
@@ -319,6 +350,9 @@ html.mode-web .stat-tiles{grid-template-columns:repeat(auto-fit,minmax(150px,1fr
 html.mode-web .form{max-width:760px}
 html.mode-web .g-item{padding:12px 10px}
 html.mode-web .g-item:hover{border-color:var(--line2)}
+html.mode-web .g-grid{grid-template-columns:repeat(auto-fill,minmax(195px,1fr)); gap:16px}
+html.mode-web .g-card{transition:border-color .15s var(--ease), transform .15s var(--ease)}
+html.mode-web .g-card:hover{border-color:rgba(0,210,184,.55); transform:translateY(-2px)}
 html.mode-web .mate{flex-basis:170px}
 html.mode-web .btn:hover{filter:brightness(1.08)}
 html.mode-web .chip:hover{color:var(--txt); border-color:var(--mut2)}
@@ -349,6 +383,7 @@ html.mode-web .sf-note{flex:1 1 340px; line-height:1.55}
   html.mode-web .cd-top .cimg.big{position:static}
   html.mode-web .view{padding:20px 16px 36px}
   html.mode-web .grid{grid-template-columns:repeat(auto-fill,minmax(160px,1fr))}
+  html.mode-web .g-grid{grid-template-columns:repeat(auto-fill,minmax(160px,1fr))}
   html.mode-web .app-header{padding:14px 16px}
   html.mode-web .site-nav-in{padding:0 10px}
   html.mode-web .sn-app{display:none}
