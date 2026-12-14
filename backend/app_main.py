@@ -3,7 +3,8 @@ import hashlib, hmac, json, os, secrets, time
 from datetime import datetime, timezone
 
 import jwt
-from fastapi import Depends, FastAPI, Header, HTTPException
+import requests
+from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -15,6 +16,10 @@ ADMIN_EMAILS = {e.strip().lower() for e in os.environ.get("ADMIN_EMAILS", "").sp
 FREE_GARAGE_LIMIT = int(os.environ.get("FREE_GARAGE_LIMIT", "200"))
 FEE_BPS = int(os.environ.get("PLATFORM_FEE_BPS", "500"))  # 5% of sale price, recorded per sale
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+VISION_MODEL = "gemini-3.8-flash"  # forced server-side; client-sent model is ignored
+VISION_DAILY_CAPS = {"free": 20, "premium": 200}  # admin: unlimited
+VISION_MAX_TOKENS = 2000
 
 # ---------------- storage ----------------
 if DATABASE_URL:
@@ -115,6 +120,10 @@ class DataIn(BaseModel):
 
 class ListingIn(BaseModel):
     listing: dict
+
+class VisionIn(BaseModel):
+    messages: list
+    max_tokens: int = 600
 
 # ---------------- app ----------------
 app = FastAPI(title="Chasiq API")
@@ -251,6 +260,39 @@ def my_orders(u=Depends(current_user)):
     bought = enrich(qall(f"SELECT * FROM orders WHERE buyer_id={PH} ORDER BY created_at DESC", (u["id"],)))
     sold = enrich(qall(f"SELECT * FROM orders WHERE seller_id={PH} ORDER BY created_at DESC", (u["id"],)))
     return {"bought": bought, "sold": sold}
+
+# ---------------- vision proxy ----------------
+# The Gemini key lives ONLY in this service's env (GEMINI_API_KEY) — clients
+# never see it and never send their own. Signed-in users get built-in AI;
+# the app falls back to a user's own on-device key on 503/429.
+_vision_hits = {}  # (user_id, 'YYYY-MM-DD') -> calls today (in-memory; resets on deploy)
+
+@app.post("/vision")
+def vision(body: VisionIn, u=Depends(current_user)):
+    if not GEMINI_API_KEY:
+        raise HTTPException(503, "vision-not-configured")
+    if u["plan"] != "admin":
+        cap = VISION_DAILY_CAPS.get(u["plan"], VISION_DAILY_CAPS["free"])
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        k = (u["id"], today)
+        if _vision_hits.get(k, 0) >= cap:
+            raise HTTPException(429, "vision-quota")
+        _vision_hits[k] = _vision_hits.get(k, 0) + 1
+        if len(_vision_hits) > 5000:  # opportunistic prune of past days
+            for kk in [x for x in _vision_hits if x[1] != today]:
+                del _vision_hits[kk]
+    payload = {"model": VISION_MODEL, "messages": body.messages,
+               "max_tokens": max(1, min(int(body.max_tokens or 600), VISION_MAX_TOKENS))}
+    try:
+        r = requests.post(
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            headers={"Authorization": "Bearer " + GEMINI_API_KEY,
+                     "Content-Type": "application/json"},
+            json=payload, timeout=90)
+    except requests.RequestException:
+        raise HTTPException(502, "vision-upstream")
+    return Response(content=r.content, status_code=r.status_code,
+                    media_type="application/json")
 
 @app.post("/orders/{oid}/complete")
 def complete_order(oid: str, u=Depends(current_user)):

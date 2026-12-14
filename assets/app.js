@@ -1072,9 +1072,9 @@ function renderMore(){
     </div>
     <div class="sec-title">✨ AI visual ID</div>
     <div class="form">
-      <div class="frow"><label>Google AI Studio key (stored only on this device)</label>
+      <div class="frow"><label>Your own Google AI Studio key (optional — stored only on this device)</label>
         <input id="m-vkey" type="password" placeholder="paste your AI Studio key">
-        <div class="small mut" style="margin:6px 0">Free key: <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>. The key lives in this browser's local storage only — it is sent to Google's API and nowhere else. Photos are processed in memory and never uploaded to Chasiq (there are no Chasiq servers).</div>
+        <div class="small mut" style="margin:6px 0"><b>Signed in?</b> Chasiq's built-in AI handles photo ID for your account automatically — no key needed. This key is an optional fallback: for signed-out use, or if your plan's daily built-in limit runs out. Free key: <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>. A saved key lives in this browser's local storage only — it is sent to Google's API and nowhere else.</div>
         <div class="small mut" id="m-vstatus" style="margin:6px 0"></div>
         <div class="row2"><button class="btn sec" id="m-vkeysave" style="flex:1">Save key</button>
         <button class="btn ghost" id="m-vkeydel" style="flex:1">Clear</button></div></div>
@@ -1164,14 +1164,14 @@ function renderMore(){
   // AI visual ID key (localStorage only — never IndexedDB, never transmitted except to Google)
   const vstat = $('#m-vstatus');
   const vkey = visionKey();
-  if(vkey){ $('#m-vkey').value = vkey; vstat.innerHTML = '✅ Key saved on this device — photo ID is ready.'; }
-  else { vstat.innerHTML = '⚪ No key saved — photo ID will ask you to add one.'; }
+  if(vkey){ $('#m-vkey').value = vkey; vstat.innerHTML = '✅ Key saved on this device — photo ID will use it whenever built-in AI can\'t answer.'; }
+  else { vstat.innerHTML = '⚪ No key saved — signed-in accounts use Chasiq\'s built-in AI automatically; signed out, photo ID will offer sign-in or this key.'; }
   $('#m-vkeysave').addEventListener('click', ()=>{
     const k = $('#m-vkey').value.trim();
-    if(k){ setVisionKey(k); vstat.innerHTML = '✅ Key saved on this device — photo ID is ready.'; toast('Vision key saved 🔑'); }
-    else { clearVisionKey(); vstat.innerHTML = '⚪ No key saved — photo ID will ask you to add one.'; toast('Key cleared'); }
+    if(k){ setVisionKey(k); vstat.innerHTML = '✅ Key saved on this device — photo ID will use it whenever built-in AI can\'t answer.'; toast('Vision key saved 🔑'); }
+    else { clearVisionKey(); vstat.innerHTML = '⚪ No key saved — signed-in accounts use Chasiq\'s built-in AI automatically; signed out, photo ID will offer sign-in or this key.'; toast('Key cleared'); }
   });
-  $('#m-vkeydel').addEventListener('click', ()=>{ clearVisionKey(); $('#m-vkey').value=''; vstat.innerHTML = '⚪ No key saved — photo ID will ask you to add one.'; toast('Key cleared'); });
+  $('#m-vkeydel').addEventListener('click', ()=>{ clearVisionKey(); $('#m-vkey').value=''; vstat.innerHTML = '⚪ No key saved — signed-in accounts use Chasiq\'s built-in AI automatically; signed out, photo ID will offer sign-in or this key.'; toast('Key cleared'); });
   { const sh = (navigator.userAgent.match(/ChasiqShell\/([0-9.]+)/) || [])[1]; $('#m-appbuild').textContent = APP_BUILD + (sh ? ' · Android shell v' + sh : ''); }
   const testOne = (url, ms)=>new Promise(res=>{
     const im = new Image(); let done = false;
@@ -1280,9 +1280,11 @@ function renderHistoryDetail(ix){
 }
 
 /* ============================== AI visual ID ============================== */
-/* Local-first: the key lives in this browser's localStorage only. It is sent
-   to Google's Generative Language API and nowhere else. Photos are processed
-   in memory; Chasiq has no servers to upload to. */
+/* Transport: signed-in users go through the Chasiq API, which holds the
+   Gemini key server-side — built-in AI, nothing to paste. A user's own AI
+   Studio key (this browser's localStorage only, sent only to Google) is the
+   fallback: signed-out use, backend not configured, or daily quota spent.
+   Photos are processed in memory and sent only to the vision model. */
 const VISION_LS_KEY = 'chasiq_vision_key';
 const VISION_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
 const VISION_MODEL = 'gemini-3.8-flash';
@@ -1290,29 +1292,59 @@ function visionKey(){ try{ return localStorage.getItem(VISION_LS_KEY)||''; }catc
 function setVisionKey(k){ try{ localStorage.setItem(VISION_LS_KEY, k); }catch(e){} }
 function clearVisionKey(){ try{ localStorage.removeItem(VISION_LS_KEY); }catch(e){} }
 
+/* One vision chat round-trip, backend-first. Returns Google's parsed JSON
+   whichever path answered. Throws 'vision-unavailable' (no path can answer),
+   'vision-quota' (only the spent daily cap stands in the way), 'Failed to
+   fetch' (backend unreachable, no own key), or 'vision-api-<status>…'. */
+async function visionChat(messages, maxTok){
+  const ownKey = visionKey();
+  if(getToken()){
+    let backendErr = '';
+    try{
+      const res = await fetch(API + '/vision', {
+        method:'POST',
+        headers:{ 'Content-Type':'application/json', 'Authorization':'Bearer ' + getToken() },
+        body: JSON.stringify({ messages: messages, max_tokens: maxTok })
+      });
+      if(res.ok) return await res.json();
+      let detail = '';
+      try{ detail = (await res.json()).detail || ''; }catch(e){}
+      if(res.status === 503) backendErr = 'vision-unavailable';
+      else if(res.status === 429) backendErr = 'vision-quota';
+      else if(res.status === 401){ localStorage.removeItem('dcToken'); ME = null; backendErr = 'vision-unavailable'; }
+      else throw new Error('vision-api-' + res.status + (detail ? ': ' + detail : ''));
+    }catch(e){
+      if(String(e.message || '').indexOf('vision-api-') === 0) throw e;
+      backendErr = backendErr || 'network';  // fetch itself failed
+    }
+    if(!ownKey) throw new Error(backendErr === 'network' ? 'Failed to fetch' : backendErr);
+    /* own key saved — fall through and ask Google directly */
+  }
+  if(!ownKey) throw new Error('vision-unavailable');
+  const res = await fetch(VISION_ENDPOINT, {
+    method:'POST',
+    headers:{ 'Content-Type':'application/json', 'Authorization':'Bearer ' + ownKey },
+    body: JSON.stringify({ model: VISION_MODEL, max_tokens: maxTok, messages: messages })
+  });
+  if(!res.ok){
+    const t = await res.text().catch(()=>'');
+    throw new Error('vision-api-' + res.status + (t ? ': ' + t.slice(0,160) : ''));
+  }
+  return await res.json();
+}
+
 const VISION_PROMPT = 'You are a die-cast model car expert. Look at this photo and identify the die-cast car. '
   + 'Return STRICT JSON only — no markdown, no commentary, just the JSON object: '
   + '{"casting":"<casting name as sold, e.g. \'Bone Shaker\'>","brand":"<one of: Hot Wheels, Matchbox, M2 Machines, GreenLight, Mini GT, Tomica, Auto World, Kaido House, Other>","series":"<series or line if visible, else empty string>","year":"<release year if you know it, else empty string>","confidence":<0-100>,"notes":"<what you actually see: color, tampos, wheels, carded or loose>"} '
   + 'If you cannot identify it, set casting to "" and confidence to 0. Never invent a casting name.';
 
 async function callVisionIdentify(dataUrl, key){
-  const res = await fetch(VISION_ENDPOINT, {
-    method:'POST',
-    headers:{ 'Content-Type':'application/json', 'Authorization':'Bearer '+key },
-    body: JSON.stringify({
-      model: VISION_MODEL,
-      max_tokens: 600,
-      messages:[{ role:'user', content:[
-        { type:'text', text:VISION_PROMPT },
-        { type:'image_url', image_url:{ url:dataUrl } }
-      ]}]
-    })
-  });
-  if(!res.ok){
-    const t = await res.text().catch(()=>'');
-    throw new Error('vision-api-'+res.status+(t?': '+t.slice(0,160):''));
-  }
-  const j = await res.json();
+  /* `key` is kept for signature compatibility — visionChat picks the
+     transport (backend when signed in, else this device's own key). */
+  const j = await visionChat([{ role:'user', content:[
+    { type:'text', text:VISION_PROMPT },
+    { type:'image_url', image_url:{ url:dataUrl } }
+  ]}], 600);
   const text = (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '';
   const m = text.match(/\{[\s\S]*\}/);
   if(!m) throw new Error('vision-no-json');
@@ -1378,24 +1410,15 @@ function parseVisionDesc(text){
   return (desc.casting_guess || desc.vehicle_words || desc.color) ? desc : null;
 }
 async function callVisionMatch(dataUrl, key){
+  /* `key` is kept for signature compatibility — visionChat picks the
+     transport (backend when signed in, else this device's own key), and
+     visionText/parseVisionDesc below work on whichever answer came back. */
   const ask = async (extra, maxTok)=>{
-    const res = await fetch(VISION_ENDPOINT, {
-      method:'POST',
-      headers:{ 'Content-Type':'application/json', 'Authorization':'Bearer '+key },
-      body: JSON.stringify({
-        model: VISION_MODEL,
-        max_tokens: maxTok,
-        messages:[{ role:'user', content:[
-          { type:'text', text:VM_PROMPT + extra },
-          { type:'image_url', image_url:{ url:dataUrl } }
-        ]}]
-      })
-    });
-    if(!res.ok){
-      const t = await res.text().catch(()=>'');
-      throw new Error('vision-api-'+res.status+(t?': '+t.slice(0,160):''));
-    }
-    return visionText(await res.json());
+    const j = await visionChat([{ role:'user', content:[
+      { type:'text', text:VM_PROMPT + extra },
+      { type:'image_url', image_url:{ url:dataUrl } }
+    ]}], maxTok);
+    return visionText(j);
   };
   let raw = await ask('', 1500);
   let desc = parseVisionDesc(raw);
@@ -1511,6 +1534,8 @@ function vmErrorText(err){
   const msg = String((err && err.message) || err);
   if(msg.indexOf('vision-api-401')===0||msg.indexOf('vision-api-400')===0) return 'Google rejected the key ('+msg.split(':')[0].replace('vision-api-','HTTP ')+'). Check it under More → AI visual ID — it must be a valid AI Studio key.';
   if(msg.indexOf('vision-api-429')===0) return 'Rate limited by Google (HTTP 429). Wait a minute and try again.';
+  if(msg.indexOf('vision-unavailable')===0) return 'Chasiq\'s built-in AI isn\'t switched on yet. For now, add your free Google AI Studio key under More → AI visual ID — it stays on this device.';
+  if(msg.indexOf('vision-quota')===0) return 'You\'ve used today\'s built-in AI matches for your plan — they reset tomorrow. Or add your own free AI Studio key under More → AI visual ID and match without a cap.';
   if(msg.indexOf('vision-no-json')===0) return 'The AI answered but not in the expected format. Try again.';
   if(msg.indexOf('Failed to fetch')>=0||msg.indexOf('NetworkError')>=0) return 'Network error — check your connection and try again.';
   return 'Something went wrong talking to the vision API.';
@@ -1518,13 +1543,16 @@ function vmErrorText(err){
 
 function visualMatchFlow(){
   const key = visionKey();
-  if(!key){
+  if(!key && !getToken()){
     const veil = modal(`<h3>✨ Visual Match</h3>
       <div class="stub-box"><span class="big">🔑</span>
-      <b>Visual Match needs your free Google AI Studio key.</b><br><br>
-      Add it under <b>More → ✨ AI visual ID</b> (get one free at aistudio.google.com/apikey). The key stays on this device — it's only ever sent to Google's API.</div>
-      <button class="btn pri block" id="vm-goset">Open AI visual ID settings</button>
+      <b>Two ways to switch on Visual Match:</b><br><br>
+      <b>1 · Sign in</b> — accounts use Chasiq's built-in AI automatically. No key to paste, nothing to set up.<br><br>
+      <b>2 · Your own key</b> — add a free Google AI Studio key under <b>More → ✨ AI visual ID</b> (get one at aistudio.google.com/apikey). It stays on this device — it's only ever sent to Google's API.</div>
+      <button class="btn pri block" id="vm-signin">Sign in to use built-in AI</button>
+      <button class="btn sec block" id="vm-goset">Use my own AI Studio key</button>
       <button class="btn ghost block" id="vm-cancel0">Cancel</button>`);
+    veil.querySelector('#vm-signin').onclick = ()=>{ closeModal(); go('more'); };
     veil.querySelector('#vm-goset').onclick = ()=>{ closeModal(); go('more'); };
     veil.querySelector('#vm-cancel0').onclick = closeModal;
     return;
@@ -1654,13 +1682,16 @@ async function identifyCarFlow(it){
   const photos = it.photos||[];
   if(!photos.length){ toast('Add a photo of the car first 📸'); return; }
   const key = visionKey();
-  if(!key){
+  if(!key && !getToken()){
     modal(`<h3>✨ Identify from photo</h3>
       <div class="stub-box"><span class="big">🔑</span>
-      <b>Photo ID needs your free Google AI Studio key.</b><br><br>
-      Add it under <b>More → ✨ AI visual ID</b> (get one free at aistudio.google.com/apikey). The key stays on this device — it's only ever sent to Google's API.</div>
-      <button class="btn sec block" id="vi-goset">Open AI visual ID settings</button>
+      <b>Two ways to switch on photo ID:</b><br><br>
+      <b>1 · Sign in</b> — accounts use Chasiq's built-in AI automatically. No key to paste, nothing to set up.<br><br>
+      <b>2 · Your own key</b> — add a free Google AI Studio key under <b>More → ✨ AI visual ID</b> (get one at aistudio.google.com/apikey). It stays on this device — it's only ever sent to Google's API.</div>
+      <button class="btn pri block" id="vi-signin">Sign in to use built-in AI</button>
+      <button class="btn sec block" id="vi-goset">Use my own AI Studio key</button>
       <button class="btn ghost block" onclick="document.getElementById('modal-root').innerHTML=''">Cancel</button>`);
+    document.getElementById('vi-signin').onclick = ()=>{ closeModal(); go('more'); };
     document.getElementById('vi-goset').onclick = ()=>{ closeModal(); go('more'); };
     return;
   }
@@ -1722,6 +1753,8 @@ async function identifyCarFlow(it){
       let friendly = 'Something went wrong talking to the vision API.';
       if(msg.indexOf('vision-api-401')===0||msg.indexOf('vision-api-400')===0) friendly = 'Google rejected the key ('+msg.split(':')[0].replace('vision-api-','HTTP ')+'). Check it under More → AI visual ID — it must be a valid AI Studio key.';
       else if(msg.indexOf('vision-api-429')===0) friendly = 'Rate limited by Google (HTTP 429). Wait a minute and try again.';
+      else if(msg.indexOf('vision-unavailable')===0) friendly = 'Chasiq\'s built-in AI isn\'t switched on yet. For now, add your free Google AI Studio key under More → AI visual ID — it stays on this device.';
+      else if(msg.indexOf('vision-quota')===0) friendly = 'You\'ve used today\'s built-in AI identifications for your plan — they reset tomorrow. Or add your own free AI Studio key under More → AI visual ID.';
       else if(msg.indexOf('vision-no-json')===0) friendly = 'The AI answered but not in the expected format. Try again.';
       else if(msg.indexOf('Failed to fetch')>=0||msg.indexOf('NetworkError')>=0) friendly = 'Network error — check your connection and try again.';
       out.innerHTML = `<div class="stub-box"><span class="big">⚠️</span><b>Identification failed.</b><br><br>${esc(friendly)}</div>`;
